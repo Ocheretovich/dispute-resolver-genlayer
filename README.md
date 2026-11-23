@@ -7,7 +7,7 @@ party, if the evidence was insufficient) may appeal once with **new evidence**,
 which triggers a fresh consensus ruling and a final outcome that other contracts
 can consume.
 
-Deployed on GenLayer Studionet: `<CONTRACT_ADDRESS>`
+Deployed on GenLayer Studionet: `0x412764A41EED74ec49E9C4abCE765eF93dCC15ef`
 
 ## Why consensus is needed
 
