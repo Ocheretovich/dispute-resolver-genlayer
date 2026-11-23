@@ -45,9 +45,13 @@ class DisputeResolver(gl.Contract):
     # ---------- write ----------
 
     @gl.public.write
-    def open_dispute(self, respondent: Address, terms: str, claim: str):
+    def open_dispute(self, respondent: str, terms: str, claim: str):
         sender = gl.message.sender_address
-        if respondent == sender:
+        try:
+            respondent_addr = Address(respondent)
+        except Exception:
+            raise Exception("respondent must be a valid 0x address")
+        if respondent_addr == sender:
             raise Exception("respondent must differ from claimant")
         self._check_text("terms", terms)
         self._check_text("claim", claim)
@@ -55,7 +59,7 @@ class DisputeResolver(gl.Contract):
         did = self.next_id
         self.disputes[did] = Dispute(
             claimant=sender,
-            respondent=respondent,
+            respondent=respondent_addr,
             terms=terms,
             claim=claim,
             defense="",
