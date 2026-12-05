@@ -4,9 +4,12 @@ from dataclasses import dataclass
 
 from genlayer import *
 
+from datetime import datetime, timezone
+
 # Dispute lifecycle:
-#   OPEN --respond--> RESPONDED --rule--> RULED --appeal--> APPEALED --rule_appeal--> FINAL
-# A RULED dispute that nobody appeals stays RULED; one appeal at most.
+#   OPEN --respond--> RESPONDED --rule--> RULED --+--appeal (inside window)--> APPEALED --rule_appeal--> FINAL
+#                                                 |
+#                                                 +--finalize (after window, no appeal)--------------> FINAL
 STATUS_OPEN = "OPEN"
 STATUS_RESPONDED = "RESPONDED"
 STATUS_RULED = "RULED"
@@ -17,6 +20,7 @@ VERDICTS = ("CLAIMANT", "RESPONDENT", "INSUFFICIENT")
 
 MAX_TEXT = 1000
 MAX_REASONING = 500
+MAX_WINDOW_SECONDS = 30 * 24 * 3600  # appeal window upper bound: 30 days
 
 
 @allow_storage
@@ -28,22 +32,31 @@ class Dispute:
     claim: str  # claimant's argument and evidence
     defense: str  # respondent's argument and evidence
     status: str
-    verdict: str  # current verdict (final once status is FINAL)
+    verdict: str  # current verdict (binding once status is FINAL)
     reasoning: str  # short justification produced under consensus
     first_verdict: str  # verdict before appeal (kept for transparency)
     appellant: str  # hex address of the appealing party ("" if none)
     appeal_evidence: str  # new evidence submitted with the appeal
-    outcome: str  # "" | UPHELD | OVERTURNED (set when FINAL)
+    outcome: str  # "" | UNAPPEALED | UPHELD | OVERTURNED (set when FINAL)
+    appeal_deadline: u256  # unix seconds; appeals allowed until this moment
 
 
 class DisputeResolver(gl.Contract):
     disputes: TreeMap[u256, Dispute]
     next_id: u256
+    appeal_window: u256  # seconds, fixed at deployment
 
-    def __init__(self):
+    def __init__(self, appeal_window_seconds: int):
+        if appeal_window_seconds < 1 or appeal_window_seconds > MAX_WINDOW_SECONDS:
+            raise Exception("appeal window must be between 1 second and 30 days")
         self.next_id = u256(0)
+        self.appeal_window = u256(appeal_window_seconds)
 
     # ---------- helpers ----------
+
+    def _now(self) -> int:
+        # Transaction datetime: identical for every validator.
+        return int(datetime.now(timezone.utc).timestamp())
 
     def _check_text(self, name: str, value: str):
         if len(value.strip()) == 0:
@@ -150,6 +163,7 @@ class DisputeResolver(gl.Contract):
             appellant="",
             appeal_evidence="",
             outcome="",
+            appeal_deadline=u256(0),
         )
         self.next_id = u256(int(did) + 1)
 
@@ -176,14 +190,18 @@ class DisputeResolver(gl.Contract):
         d.verdict = verdict
         d.first_verdict = verdict
         d.reasoning = reasoning
+        d.appeal_deadline = u256(self._now() + int(self.appeal_window))
         d.status = STATUS_RULED
 
     @gl.public.write
     def appeal(self, dispute_id: u256, evidence: str):
-        # One appeal, by a party who can lose by the ruling, with NEW evidence.
+        # One appeal, inside the window, by a party who can lose by the ruling,
+        # with NEW evidence.
         d = self._get(dispute_id)
         if d.status != STATUS_RULED:
             raise Exception("only a RULED dispute can be appealed")
+        if self._now() > int(d.appeal_deadline):
+            raise Exception("appeal window has closed")
         sender = gl.message.sender_address
         is_claimant = sender == d.claimant
         is_respondent = sender == d.respondent
@@ -215,6 +233,20 @@ class DisputeResolver(gl.Contract):
         d.reasoning = reasoning
         d.status = STATUS_FINAL
 
+    @gl.public.write
+    def finalize(self, dispute_id: u256):
+        # Permissionless finalization of an unappealed ruling. The losing party's
+        # cooperation is not needed: once the appeal window has passed, anyone
+        # can make the first ruling binding.
+        d = self._get(dispute_id)
+        if d.status != STATUS_RULED:
+            raise Exception("only a RULED dispute can be finalized without appeal")
+        if self._now() <= int(d.appeal_deadline):
+            raise Exception("appeal window is still open")
+
+        d.outcome = "UNAPPEALED"
+        d.status = STATUS_FINAL
+
     # ---------- read ----------
 
     @gl.public.view
@@ -233,6 +265,7 @@ class DisputeResolver(gl.Contract):
             "appellant": d.appellant,
             "appeal_evidence": d.appeal_evidence,
             "outcome": d.outcome,
+            "appeal_deadline": int(d.appeal_deadline),
         }
 
     @gl.public.view
@@ -250,7 +283,12 @@ class DisputeResolver(gl.Contract):
             "final": is_final,
             "verdict": d.verdict if is_final else "",
             "winner": winner,
+            "outcome": d.outcome if is_final else "",
         }
+
+    @gl.public.view
+    def get_appeal_window(self) -> int:
+        return int(self.appeal_window)
 
     @gl.public.view
     def total_disputes(self) -> int:
